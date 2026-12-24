@@ -70,7 +70,7 @@ TEAM_COLORS = [
 TEAM_NAMES = ["BLUE COMMAND", "RED COMMAND"]
 
 # ── Resource / build system ───────────────────────────────────────────────────
-# Planet  → material mapping (see MinerShip._PLANET_YIELDS / _ASTEROID_YIELDS)
+# Planet  → material mapping (see PLANET_YIELDS / ASTEROID_YIELDS in entities.py)
 # home    → Iron + Nickel
 # rocky   → Iron + Nickel + Copper (higher yield)
 # water   → Ice + Silicon
@@ -883,7 +883,7 @@ def draw_hud(screen, camera, ai_characters, player_team, selected_ships,
             mats = list(ylds.keys())
             if not mats:
                 return getattr(entity, 'planet_type', '?').title(), (180, 180, 180)
-            name = '+'.join(MATERIAL_ABBREV.get(m, m.title()) for m in mats[:2])
+            name = '+'.join(MATERIAL_ABBREV.get(m, m.title()) for m in mats)
             col  = MATERIAL_COLOR.get(mats[0], (200, 200, 200))
             return name, col
 
@@ -1246,37 +1246,58 @@ def _safe_asteroids(asteroids, all_ships, enemy_team, miner_wx, miner_wy,
     return candidates[:near_count]
 
 
+# Planet types the AI always keeps one miner on, most important first.
+# Every ship costs iron, so rocky planets come before everything else.
+_AI_PLANET_PRIORITY = ('rocky', 'water', 'gas')
+
+
 def _ai_assign_miners(team, miners, asteroids, planets_by_team, all_ships=None):
-    """Send idle miners to nearby safe asteroids (random pick from closest),
-    falling back to own planets. Spreads miners across targets."""
-    idle = [m for m in miners if m.team == team and m.alive and m.state == 'idle']
-    if not idle:
-        return
+    """Keep one miner on each planet type in _AI_PLANET_PRIORITY, then send
+    spare idle miners to nearby safe asteroids (or own planets if none).
+
+    If a planet type is uncovered and nobody is idle, a miner is pulled off
+    an asteroid to cover it."""
+    own         = [m for m in miners if m.team == team and m.alive]
+    idle        = [m for m in own if m.state == 'idle']
+    on_asteroid = [m for m in own if m.state != 'idle' and m._asteroid_mode]
+    own_planets = list(planets_by_team.get(team, []))
 
     # Count how many miners are already committed to each target
     load: dict = {}
-    for m in miners:
-        if m.team == team and m.alive and m.state in ('to_planet', 'landed'):
-            tgt = getattr(m, '_landed_planet', None)
-            if tgt is not None:
-                load[id(tgt)] = load.get(id(tgt), 0) + 1
+    for m in own:
+        if m.state != 'idle' and m._target is not None:
+            load[id(m._target)] = load.get(id(m._target), 0) + 1
 
-    enemy_team  = 1 - team
-    own_planets = list(planets_by_team.get(team, []))
+    def _dist(m, body):
+        return math.hypot(body.wx + body.radius - (m.wx + m.width  / 2),
+                          body.wy + body.radius - (m.wy + m.height / 2))
 
-    for m in idle:
-        mcx = m.wx + m.width  / 2
-        mcy = m.wy + m.height / 2
-        nearby_asts = _safe_asteroids(
-            asteroids, all_ships or [], enemy_team, mcx, mcy)
-        if nearby_asts:
-            target = random.choice(nearby_asts)
-        elif own_planets:
-            target = min(own_planets, key=lambda t: load.get(id(t), 0))
-        else:
+    def _send(m, body):
+        m.send_to(body)
+        load[id(body)] = load.get(id(body), 0) + 1
+
+    # ── Planet coverage ───────────────────────────────────────────────────────
+    for ptype in _AI_PLANET_PRIORITY:
+        bodies = [p for p in own_planets if p.planet_type == ptype]
+        if not bodies or any(load.get(id(p), 0) for p in bodies):
             continue
-        m.send_to(target)
-        load[id(target)] = load.get(id(target), 0) + 1
+        pool = idle or on_asteroid
+        if not pool:
+            break
+        m, body = min(((m, p) for m in pool for p in bodies),
+                      key=lambda pair: _dist(*pair))
+        pool.remove(m)
+        _send(m, body)
+
+    # ── Spare miners ──────────────────────────────────────────────────────────
+    for m in idle:
+        nearby_asts = _safe_asteroids(
+            asteroids, all_ships or [], 1 - team,
+            m.wx + m.width / 2, m.wy + m.height / 2)
+        if nearby_asts:
+            _send(m, random.choice(nearby_asts))
+        elif own_planets:
+            _send(m, min(own_planets, key=lambda t: load.get(id(t), 0)))
 
 
 def _ai_queue_build(team, constructors_by_team, miners, cargo_ships,
@@ -1287,8 +1308,11 @@ def _ai_queue_build(team, constructors_by_team, miners, cargo_ships,
         return
     mat = team_materials[team]
 
-    own_miners = sum(1 for m in miners if m.team == team and m.alive)
-    own_cargo  = sum(1 for c in cargo_ships if c.team == team and c.alive)
+    # Include ships still in the queue so the AI doesn't overshoot its targets
+    own_miners = (sum(1 for m in miners if m.team == team and m.alive)
+                  + constructor.build_queue.count('MinerShip'))
+    own_cargo  = (sum(1 for c in cargo_ships if c.team == team and c.alive)
+                  + constructor.build_queue.count('CargoShip'))
 
     # How many targets are actually worth mining right now?
     rich_asts   = [a for a in (asteroids or []) if hasattr(a, 'resources') and a.resources > 30]
@@ -1567,11 +1591,8 @@ def main():
 
     # AI team's starting miners auto-assign immediately
     _ai_team = 1 - player_team
-    for _m in miners:
-        if _m.team == _ai_team:
-            _tp = planets_by_team.get(_ai_team, [])
-            if _tp:
-                _m.send_to(random.choice(_tp))
+    _ai_assign_miners(_ai_team, miners, asteroids, planets_by_team,
+                      all_ships=ai_characters)
 
     constructor_menu_open          = False
     constructor_menu_ref           = None
@@ -2408,7 +2429,7 @@ def main():
         if ai_build_timer <= 0.0:
             ai_build_timer = 6.0
             _ai_queue_build(enemy_team, constructors_by_team, miners, cargo_ships,
-                            team_materials)
+                            team_materials, asteroids, planets_by_team)
             # Assign any AI miners that are still idle
             _ai_assign_miners(enemy_team, miners, asteroids,
                               planets_by_team, all_ships=ai_characters)

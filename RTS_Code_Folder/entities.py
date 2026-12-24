@@ -6,14 +6,19 @@ import math
 import random
 import pygame
 
-_ALL_MATERIALS = [
-    'iron', 'nickel', 'copper', 'silicon', 'ice',
-    'helium3', 'fuel', 'titanium', 'platinum', 'crystal', 'uranium',
-]
-
-_GAS_MATERIALS          = {'helium3', 'fuel'}
-_SOLID_LIQUID_MATERIALS = {'iron', 'nickel', 'copper', 'silicon', 'ice',
-                            'titanium', 'platinum', 'crystal', 'uranium'}
+# Fixed yields by body type  {planet_type: {material: rate/s}}
+# Planets are infinite; the home planet is deliberately the weakest source.
+PLANET_YIELDS = {
+    'home':  {'iron': 2.0, 'nickel': 1.5},
+    'rocky': {'iron': 5.0, 'nickel': 3.0, 'copper': 2.0},
+    'water': {'ice': 3.0, 'silicon': 2.5},
+    'gas':   {'helium3': 2.0, 'fuel': 3.5},
+}
+# Asteroids are finite; their rates sum to the total depletion rate.
+ASTEROID_YIELDS = {
+    'asteroid': {'titanium': 8.0, 'uranium': 4.0},
+    'glowing':  {'crystal': 5.0, 'platinum': 3.0},
+}
 
 
 class Entity:
@@ -111,46 +116,7 @@ class Planet(Entity):
         super().__init__(star_x + math.cos(angle) * orbit_radius - radius,
                          star_y + math.sin(angle) * orbit_radius - radius,
                          radius * 2, radius * 2, color)
-        # Build type-biased material weights and rate functions.
-        # Any material can appear, but each planet type strongly favours its category.
-        # Planet rates are capped at 5.0 so asteroids (min 8.0) always beat planets in quantity.
-        if planet_type == 'gas':
-            # Highest gas concentration of any source; other materials rarely present.
-            _weights = [9 if m in _GAS_MATERIALS else 1 for m in _ALL_MATERIALS]
-            def _rate(m):
-                return random.uniform(3.0, 5.0) if m in _GAS_MATERIALS else random.uniform(0.4, 1.5)
-        elif planet_type == 'rocky':
-            _weights = [1 if m in _GAS_MATERIALS else 8 for m in _ALL_MATERIALS]
-            def _rate(m):
-                return random.uniform(0.3, 1.0) if m in _GAS_MATERIALS else random.uniform(2.0, 4.5)
-        elif planet_type == 'water':
-            _water_pref = {'ice', 'copper'}
-            _weights = [8 if m in _water_pref else (1 if m in _GAS_MATERIALS else 3)
-                        for m in _ALL_MATERIALS]
-            def _rate(m):
-                if m in _GAS_MATERIALS: return random.uniform(0.3, 1.0)
-                if m in _water_pref:    return random.uniform(2.5, 4.5)
-                return random.uniform(1.0, 2.5)
-        else:  # home
-            _home_pref = {'iron', 'nickel', 'copper', 'silicon'}
-            _weights = [6 if m in _home_pref else (1 if m in _GAS_MATERIALS else 2)
-                        for m in _ALL_MATERIALS]
-            def _rate(m):
-                if m in _GAS_MATERIALS: return random.uniform(0.5, 1.5)
-                if m in _home_pref:     return random.uniform(1.5, 3.5)
-                return random.uniform(0.8, 2.0)
-
-        # Weighted sample without replacement
-        _pool = list(zip(_ALL_MATERIALS, _weights))
-        _chosen = []
-        for _ in range(random.randint(2, 4)):
-            if not _pool:
-                break
-            _ms, _ws = zip(*_pool)
-            _pick = random.choices(_ms, weights=_ws, k=1)[0]
-            _chosen.append(_pick)
-            _pool = [(m, w) for m, w in _pool if m != _pick]
-        self.yields = {m: round(_rate(m), 1) for m in _chosen}
+        self.yields = dict(PLANET_YIELDS[planet_type])
 
     def update(self, dt: float):
         self.angle = (self.angle + self.orbit_speed * dt) % math.tau
@@ -598,19 +564,6 @@ class MinerShip(Entity):
     SPEED      = 310.0
     DOCK_RANGE = 300.0
 
-    # Infinite-resource planet yields  {ptype: {material: rate/s}}
-    _PLANET_YIELDS = {
-        'home':  {'iron': 2.0, 'nickel': 1.5},
-        'rocky': {'iron': 5.0, 'nickel': 3.0, 'copper': 2.0},
-        'water': {'ice': 3.0, 'silicon': 2.5},
-        'gas':   {'helium3': 2.0, 'fuel': 3.5},
-    }
-    # Finite asteroid yields  {ptype: {material: rate/s}}  — rates sum to total depletion rate
-    _ASTEROID_YIELDS = {
-        'asteroid': {'titanium': 8.0, 'uranium': 4.0},
-        'glowing':  {'crystal': 5.0, 'platinum': 3.0},
-    }
-
     def __init__(self, wx: float, wy: float, team: int, planets: list):
         color = (200, 235, 255) if team == 0 else (255, 210, 200)
         super().__init__(wx, wy, 28, 15, color)
@@ -677,11 +630,9 @@ class MinerShip(Entity):
                 self.angle = abs_angle + math.pi   # nose faces inward toward planet
                 if self.drill_hp > 0:
                     self._drill_spin += 4.5 * dt
-                    ptype = getattr(self._landed_planet, 'planet_type', None)
                     if hasattr(self._landed_planet, 'resources'):
                         # Finite asteroid: split total mined proportionally across yields
-                        yields     = getattr(self._landed_planet, 'yields',
-                                             self._ASTEROID_YIELDS.get(ptype, {}))
+                        yields     = self._landed_planet.yields
                         total_rate = sum(yields.values()) or 1.0
                         mined      = min(total_rate * dt, self._landed_planet.resources)
                         self._landed_planet.resources -= mined
@@ -705,8 +656,7 @@ class MinerShip(Entity):
                             self.cargo_hold[mat] += mined * (rate / total_rate)
                     else:
                         # Infinite planet: add all yields for this planet type
-                        for mat, rate in getattr(self._landed_planet, 'yields',
-                                                 self._PLANET_YIELDS.get(ptype, {})).items():
+                        for mat, rate in self._landed_planet.yields.items():
                             self.cargo_hold[mat] += rate * dt
             return
 
@@ -1340,8 +1290,7 @@ class GlowingAsteroid:
         self.glow_color  = random.choice(self._GLOW_PALETTE)
         self._rock_color = (168, 162, 155)
         self._rock_rim   = (210, 205, 200)
-        # Set yields based on asteroid type (glowing asteroids)
-        self.yields = {'crystal': 5.0, 'platinum': 3.0}
+        self.yields = dict(ASTEROID_YIELDS[self.planet_type])
 
     def update(self, dt: float) -> None:
         self.time += dt
@@ -1436,8 +1385,7 @@ class MineableAsteroid:
 
         self._col_fill = (138, 132, 124)
         self._col_rim  = (195, 190, 185)
-        # Set yields based on asteroid type (mineable/normal asteroids)
-        self.yields = {'titanium': 8.0, 'uranium': 4.0}
+        self.yields = dict(ASTEROID_YIELDS[self.planet_type])
 
     def update(self, dt: float) -> None:
         pass
